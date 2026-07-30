@@ -6,7 +6,6 @@ import (
 	"os"
 	"os/signal"
 	"strconv"
-	"sync"
 	"syscall"
 	"time"
 
@@ -146,8 +145,6 @@ func runForeground(cfg *config.Config) error {
 
 	printBanner(cfg, database)
 
-	var hookWg sync.WaitGroup
-
 	sigCh := make(chan os.Signal, 1)
 	signal.Notify(sigCh, syscall.SIGTERM, syscall.SIGINT)
 
@@ -160,31 +157,79 @@ func runForeground(cfg *config.Config) error {
 	failCount := 0
 	calendars := cfg.ResolvedCalendars()
 
-	doSync := func() {
-		syncGen, _ := database.GetSyncGeneration()
+	doSync := func(trigger string) {
+		started := time.Now().UTC()
+		cycleID, cycleIDErr := newCycleID()
+		syncGen, generationErr := database.GetSyncGeneration()
 		newGen := syncGen + 1
 
 		var allEvents []calendar.Event
 		var allDiffs []calendar.DiffResult
 		fullSyncCalendars := make([]string, 0, len(calendars))
+		calendarIndexes := make(map[string]int, len(calendars))
+		results := make([]calendar.SyncCalendarResult, 0, len(calendars))
+		errors := make([]calendar.SyncError, 0)
+		committed := 0
+
+		if generationErr != nil {
+			message := safeSyncError(fmt.Errorf("read sync generation: %w", generationErr))
+			errors = append(errors, calendar.SyncError{Stage: "calendar_persist", Message: message})
+			for _, cal := range calendars {
+				calendarIndexes[cal.ID] = len(results)
+				results = append(results, calendar.SyncCalendarResult{CalendarID: cal.ID, Outcome: "failed", Error: message})
+			}
+			log.Error("sync", message)
+		}
 
 		for _, cal := range calendars {
-			syncToken, _ := database.GetSyncToken(cal.ID)
+			if generationErr != nil {
+				break
+			}
+			calendarIndexes[cal.ID] = len(results)
+			result := calendar.SyncCalendarResult{CalendarID: cal.ID, Outcome: "failed"}
+			syncToken, err := database.GetSyncToken(cal.ID)
+			if err != nil {
+				message := safeSyncError(fmt.Errorf("read sync token: %w", err))
+				result.Error = message
+				results = append(results, result)
+				errors = append(errors, calendar.SyncError{Stage: "calendar_persist", CalendarID: cal.ID, Message: message})
+				log.Error("sync", fmt.Sprintf("Calendar %s: %s", cal.ID, message))
+				continue
+			}
+			result.Mode = syncMode(syncToken == "")
 			events, newToken, fullSync, err := syncer.Sync(ctx, cal.ID, syncToken)
+			result.Mode = syncMode(fullSync)
 			if err != nil {
 				failCount++
+				message := safeSyncError(err)
+				result.Error = message
+				results = append(results, result)
+				errors = append(errors, calendar.SyncError{Stage: "calendar_sync", CalendarID: cal.ID, Message: message})
 				if failCount >= 5 {
 					log.Error("sync", fmt.Sprintf("Calendar %s sync failed %d times. Check your network connection.", cal.ID, failCount))
 				} else {
-					log.Warn("sync", fmt.Sprintf("Sync %s failed (attempt %d): %v", cal.ID, failCount, err))
+					log.Warn("sync", fmt.Sprintf("Sync %s failed (attempt %d): %s", cal.ID, failCount, message))
 				}
 				continue
 			}
+			if newToken == "" {
+				message := "sync response did not include a final sync token"
+				result.Error = message
+				results = append(results, result)
+				errors = append(errors, calendar.SyncError{Stage: "calendar_sync", CalendarID: cal.ID, Message: message})
+				log.Error("sync", fmt.Sprintf("Calendar %s: %s", cal.ID, message))
+				continue
+			}
 			failCount = 0
+			result.Fetched = len(events)
 
 			diffs, err := diffEventsBeforeUpsert(database, events)
 			if err != nil {
-				log.Error("sync", fmt.Sprintf("Failed to diff %s: %v", cal.ID, err))
+				message := safeSyncError(err)
+				result.Error = message
+				results = append(results, result)
+				errors = append(errors, calendar.SyncError{Stage: "calendar_persist", CalendarID: cal.ID, Message: message})
+				log.Error("sync", fmt.Sprintf("Failed to diff %s: %s", cal.ID, message))
 				continue
 			}
 
@@ -195,17 +240,26 @@ func runForeground(cfg *config.Config) error {
 					}
 				}
 
-				if newToken != "" {
-					if err := tx.SetSyncToken(cal.ID, newToken); err != nil {
-						return fmt.Errorf("saving sync token: %w", err)
-					}
+				if err := tx.SetSyncToken(cal.ID, newToken); err != nil {
+					return fmt.Errorf("saving sync token: %w", err)
 				}
 				return nil
 			}); err != nil {
-				log.Error("sync", fmt.Sprintf("Transaction failed for %s: %v", cal.ID, err))
+				message := safeSyncError(err)
+				result.Error = message
+				results = append(results, result)
+				errors = append(errors, calendar.SyncError{Stage: "calendar_persist", CalendarID: cal.ID, Message: message})
+				log.Error("sync", fmt.Sprintf("Transaction failed for %s: %s", cal.ID, message))
 				continue
 			}
 
+			committed++
+			result.Outcome = "success"
+			counts := calendar.CountDiffs(diffs)
+			result.Added = counts.Added
+			result.Modified = counts.Modified
+			result.Deleted = counts.Deleted
+			results = append(results, result)
 			allEvents = append(allEvents, events...)
 			allDiffs = append(allDiffs, diffs...)
 			if fullSync {
@@ -216,8 +270,14 @@ func runForeground(cfg *config.Config) error {
 		for _, calendarID := range fullSyncCalendars {
 			deleted, err := database.DeleteStaleSyncGenerationForCalendar(calendarID, newGen)
 			if err != nil {
-				log.Error("sync", fmt.Sprintf("Failed to clean stale events for %s: %v", calendarID, err))
+				message := safeSyncError(err)
+				idx := calendarIndexes[calendarID]
+				results[idx].Outcome = "degraded"
+				results[idx].Error = message
+				errors = append(errors, calendar.SyncError{Stage: "stale_cleanup", CalendarID: calendarID, Message: message})
+				log.Error("sync", fmt.Sprintf("Failed to clean stale events for %s: %s", calendarID, message))
 			} else if len(deleted) > 0 {
+				results[calendarIndexes[calendarID]].Deleted += len(deleted)
 				log.Info("sync", fmt.Sprintf("Removed %d stale events from %s", len(deleted), calendarID))
 			}
 		}
@@ -225,39 +285,44 @@ func runForeground(cfg *config.Config) error {
 		sched.ProcessDiff(ctx, allDiffs)
 
 		if err := sched.ScheduleFromDB(ctx); err != nil {
-			log.Error("scheduler", fmt.Sprintf("Failed to schedule: %v", err))
+			message := safeSyncError(err)
+			errors = append(errors, calendar.SyncError{Stage: "scheduler_rebuild", Message: message})
+			log.Error("scheduler", fmt.Sprintf("Failed to schedule: %s", message))
 		}
 
 		log.Info("sync", fmt.Sprintf("Synced %d events across %d calendars, %d diffs, %d timers active",
 			len(allEvents), len(calendars), len(allDiffs), sched.TimerCount()))
+
+		completed := time.Now().UTC()
+		payload := buildSyncHookPayload(cycleID, trigger, started, completed, committed, results, errors)
+		if cycleIDErr != nil {
+			log.Error("hooks", fmt.Sprintf("Failed to create after-sync cycle ID; skipping hooks: %v", cycleIDErr))
+			return
+		}
+		syncHooks, err := hooks.DiscoverType("after-sync")
+		if err != nil {
+			log.Error("hooks", fmt.Sprintf("Failed to discover after-sync hooks: %v", err))
+			return
+		}
+		executor.FireSyncHooks(ctx, payload, syncHooks)
 	}
 
-	doSync()
+	doSync("startup")
 
 	for {
 		select {
 		case <-ticker.C:
-			doSync()
+			doSync("scheduled")
 		case <-syncCh:
 			log.Info("daemon", "Received SIGUSR1, forcing sync")
-			doSync()
+			doSync("manual")
 			ticker.Reset(time.Duration(cfg.SyncIntervalSeconds) * time.Second)
 		case sig := <-sigCh:
 			log.Info("daemon", fmt.Sprintf("Received %s, shutting down...", sig))
 			ticker.Stop()
 			sched.CancelAll()
 
-			done := make(chan struct{})
-			go func() {
-				hookWg.Wait()
-				close(done)
-			}()
-			select {
-			case <-done:
-				log.Info("daemon", "All hooks completed, exiting cleanly")
-			case <-time.After(5 * time.Second):
-				log.Warn("daemon", "Shutdown timeout, force exiting with unfinished hooks")
-			}
+			log.Info("daemon", "All hooks completed, exiting cleanly")
 			return nil
 		}
 	}
@@ -311,7 +376,7 @@ func printBanner(cfg *config.Config, database *db.DB) {
 
 	hookLine := "  Hooks:   "
 	parts := []string{}
-	for _, t := range []string{"before-event-start", "on-event-start", "on-event-end"} {
+	for _, t := range hooks.ValidTypes {
 		if c, ok := hookCounts[t]; ok && c > 0 {
 			parts = append(parts, fmt.Sprintf("%d %s", c, t))
 		}

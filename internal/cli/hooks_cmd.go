@@ -38,10 +38,15 @@ var hooksNewCmd = &cobra.Command{
 }
 
 var hooksSchemaCmd = &cobra.Command{
-	Use:   "schema",
+	Use:   "schema [type]",
 	Short: "Print the JSON schema that hooks receive on stdin",
+	Args:  cobra.MaximumNArgs(1),
 	RunE: func(cmd *cobra.Command, args []string) error {
-		return runHooksSchema()
+		hookType := ""
+		if len(args) == 1 {
+			hookType = args[0]
+		}
+		return runHooksSchema(hookType)
 	},
 }
 
@@ -49,6 +54,7 @@ func init() {
 	hooksCmd.AddCommand(hooksListCmd)
 	hooksCmd.AddCommand(hooksNewCmd)
 	hooksCmd.AddCommand(hooksSchemaCmd)
+	hooksCmd.AddCommand(hooksHistoryCmd)
 }
 
 func runHooksList() error {
@@ -107,14 +113,7 @@ func runHooksNew(hookType, name string) error {
 		return err
 	}
 
-	valid := false
-	for _, t := range hooks.ValidTypes {
-		if hookType == t {
-			valid = true
-			break
-		}
-	}
-	if !valid {
+	if !hooks.IsValidType(hookType) {
 		errMsg(
 			fmt.Sprintf("Invalid hook type: %s", hookType),
 			fmt.Sprintf("Valid types: %s", joinParts(hooks.ValidTypes)),
@@ -152,6 +151,20 @@ LINK=$(echo "$EVENT" | jq -r '.meeting_link // empty')
 
 echo "Hook fired: $TITLE at $START"
 `, hookType, name)
+	if hookType == "after-sync" {
+		template = fmt.Sprintf(`#!/usr/bin/env bash
+# Calvin after-sync hook: %s
+# Receives sync-cycle JSON on stdin. Run: calvin hooks schema after-sync
+
+SYNC=$(cat /dev/stdin)
+OUTCOME=$(echo "$SYNC" | jq -r '.outcome')
+TRIGGER=$(echo "$SYNC" | jq -r '.trigger')
+DURATION_MS=$(echo "$SYNC" | jq -r '.duration_ms')
+CHANGES=$(echo "$SYNC" | jq -r '.totals | (.added + .modified + .deleted)')
+
+echo "Sync $OUTCOME ($TRIGGER): $CHANGES changes in ${DURATION_MS}ms"
+`, name)
+	}
 
 	if err := os.WriteFile(hookPath, []byte(template), 0755); err != nil {
 		return err
@@ -168,7 +181,7 @@ echo "Hook fired: $TITLE at $START"
 	fmt.Printf("  %s Created %s/%s\n", symPass(), hookType, name)
 	fmt.Printf("  Path: %s\n", dim(hookPath))
 	fmt.Println()
-	fmt.Printf("  Test it: %s\n", cyan("calvin test "+name))
+	fmt.Printf("  Test it: %s\n", cyan("calvin test --type "+hookType+" "+name))
 	fmt.Printf("  Edit it: %s\n", cyan("$EDITOR "+hookPath))
 	fmt.Println()
 
@@ -193,7 +206,17 @@ func validateHookName(name string) error {
 	return nil
 }
 
-func runHooksSchema() error {
+func runHooksSchema(hookType string) error {
+	if hookType != "" && !hooks.IsValidType(hookType) {
+		return newExitError(2, "hooks schema", "invalid_hook_type", fmt.Sprintf("invalid hook type: %s", hookType), map[string]any{"valid_types": hooks.ValidTypes}, nil)
+	}
+	if hookType == "after-sync" {
+		schema, err := namedSchema("sync-hook-payload")
+		if err != nil {
+			return err
+		}
+		return printJSON(schema)
+	}
 	if wantsJSON() {
 		schema, err := namedSchema("hook-payload")
 		if err != nil {

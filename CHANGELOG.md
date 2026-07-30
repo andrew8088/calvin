@@ -2,6 +2,16 @@
 
 ## Unreleased
 
+### Added
+
+- Added `after-sync` hooks with versioned cycle payloads, per-calendar outcomes, change totals, timing, and structured errors.
+- Added `calvin hooks history`, cycle-aware execution records, and the `sync-hook-payload` schema.
+- Added lifecycle-hook templates and deterministic `calvin test --type after-sync` support.
+
+### Fixed
+
+- Event diff counts now reflect transitions into and out of the active calendar view.
+
 ## v0.9.0 — 2026-04-17
 
 ### Added

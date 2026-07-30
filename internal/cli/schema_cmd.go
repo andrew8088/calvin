@@ -27,10 +27,71 @@ func namedSchema(name string) (any, error) {
 	switch name {
 	case "hook-payload":
 		return hookPayloadSchema(), nil
+	case "sync-hook-payload":
+		return syncHookPayloadSchema(), nil
 	case "command-result":
 		return commandResultSchema(), nil
 	default:
 		return nil, newExitError(2, "schema", "unknown_schema", fmt.Sprintf("unknown schema: %s", name), nil, nil)
+	}
+}
+
+func syncHookPayloadSchema() map[string]any {
+	counts := map[string]any{
+		"type": "object",
+		"properties": map[string]any{
+			"fetched":  map[string]any{"type": "integer", "minimum": 0},
+			"added":    map[string]any{"type": "integer", "minimum": 0},
+			"modified": map[string]any{"type": "integer", "minimum": 0},
+			"deleted":  map[string]any{"type": "integer", "minimum": 0},
+		},
+		"required": []string{"fetched", "added", "modified", "deleted"},
+	}
+	return map[string]any{
+		"$schema": "https://json-schema.org/draft/2020-12/schema",
+		"title":   "Calvin After-Sync Hook Payload",
+		"type":    "object",
+		"properties": map[string]any{
+			"schema_version": map[string]any{"const": 1},
+			"hook_type":      map[string]any{"const": "after-sync"},
+			"cycle_id":       map[string]any{"type": "string", "pattern": "^[0-9a-f]{32}$"},
+			"trigger":        map[string]any{"enum": []string{"startup", "scheduled", "manual"}},
+			"started_at":     map[string]any{"type": "string", "format": "date-time"},
+			"completed_at":   map[string]any{"type": "string", "format": "date-time"},
+			"duration_ms":    map[string]any{"type": "integer", "minimum": 0},
+			"outcome":        map[string]any{"enum": []string{"success", "degraded", "failed"}},
+			"totals":         counts,
+			"calendars": map[string]any{
+				"type": "array",
+				"items": map[string]any{
+					"type": "object",
+					"properties": map[string]any{
+						"calendar_id": map[string]any{"type": "string"},
+						"outcome":     map[string]any{"enum": []string{"success", "degraded", "failed"}},
+						"mode":        map[string]any{"enum": []string{"full", "incremental"}},
+						"fetched":     map[string]any{"type": "integer", "minimum": 0},
+						"added":       map[string]any{"type": "integer", "minimum": 0},
+						"modified":    map[string]any{"type": "integer", "minimum": 0},
+						"deleted":     map[string]any{"type": "integer", "minimum": 0},
+						"error":       map[string]any{"type": "string"},
+					},
+					"required": []string{"calendar_id", "outcome", "fetched", "added", "modified", "deleted"},
+				},
+			},
+			"errors": map[string]any{
+				"type": "array",
+				"items": map[string]any{
+					"type": "object",
+					"properties": map[string]any{
+						"stage":       map[string]any{"enum": []string{"calendar_sync", "calendar_persist", "stale_cleanup", "diff_processing", "scheduler_rebuild"}},
+						"calendar_id": map[string]any{"type": "string"},
+						"message":     map[string]any{"type": "string"},
+					},
+					"required": []string{"stage", "message"},
+				},
+			},
+		},
+		"required": []string{"schema_version", "hook_type", "cycle_id", "trigger", "started_at", "completed_at", "duration_ms", "outcome", "totals", "calendars", "errors"},
 	}
 }
 

@@ -221,7 +221,71 @@ func TestTestCommandJSONModeReturnsStructuredResult(t *testing.T) {
 	seedHook(t, temp, "before-event-start", "example-json", "#!/bin/sh\necho hook-ran\n")
 
 	stdout, stderr, err := runCLIWithEnv(t, env, "test", "example-json", "--json")
-	if err != nil || stderr != "" || !json.Valid([]byte(stdout)) || !containsJSONKey(stdout, "ok") {
+	if err != nil || stderr != "" || !json.Valid([]byte(stdout)) || !containsJSONKey(stdout, "ok") || !strings.Contains(stdout, `"success": true`) || !strings.Contains(stdout, `"event_title"`) {
+		t.Fatalf("stdout=%s stderr=%s err=%v", stdout, stderr, err)
+	}
+}
+
+func TestAfterSyncTestUsesDeterministicPayloadAndEnvironment(t *testing.T) {
+	temp, env := isolatedEnv(t)
+	seedHook(t, temp, "after-sync", "verify-sync", `#!/bin/sh
+test "$CALVIN_HOOK_TYPE" = after-sync || exit 2
+test "$CALVIN_CYCLE_ID" = 00000000000000000000000000000001 || exit 3
+test -n "$CALVIN_SYNC_FILE" || exit 4
+grep -q '"trigger":"manual"' "$CALVIN_SYNC_FILE" || exit 5
+echo sync-ran
+`)
+
+	stdout, stderr, err := runCLIWithEnv(t, env, "test", "verify-sync", "--type", "after-sync", "--json")
+	if err != nil || stderr != "" || !json.Valid([]byte(stdout)) || !strings.Contains(stdout, "sync-ran") {
+		t.Fatalf("stdout=%s stderr=%s err=%v", stdout, stderr, err)
+	}
+}
+
+func TestTypedAfterSyncTestIgnoresBrokenEventHookDirectory(t *testing.T) {
+	temp, env := isolatedEnv(t)
+	seedHook(t, temp, "after-sync", "verify-sync", "#!/bin/sh\necho sync-ran\n")
+	broken := filepath.Join(temp, "config", "calvin", "hooks", "before-event-start")
+	if err := os.WriteFile(broken, []byte("not a directory"), 0644); err != nil {
+		t.Fatal(err)
+	}
+
+	stdout, stderr, err := runCLIWithEnv(t, env, "test", "verify-sync", "--type", "after-sync", "--json")
+	if err != nil || stderr != "" || !strings.Contains(stdout, "sync-ran") {
+		t.Fatalf("stdout=%s stderr=%s err=%v", stdout, stderr, err)
+	}
+}
+
+func TestFailedHookTestJSONReturnsSingleErrorEnvelope(t *testing.T) {
+	temp, env := isolatedEnv(t)
+	seedHook(t, temp, "after-sync", "fail-sync", "#!/bin/sh\necho boom >&2\nexit 7\n")
+
+	stdout, stderr, err := runCLIWithEnv(t, env, "test", "fail-sync", "--type", "after-sync", "--json")
+	if exitCode(err) != 1 || stdout != "" || !json.Valid([]byte(stderr)) || !strings.Contains(stderr, `"code": "hook_failed"`) || !strings.Contains(stderr, `"exit_code": 7`) {
+		t.Fatalf("stdout=%s stderr=%s err=%v", stdout, stderr, err)
+	}
+}
+
+func TestFailedHookTestTextShowsDiagnostics(t *testing.T) {
+	temp, env := isolatedEnv(t)
+	seedHook(t, temp, "after-sync", "fail-sync", "#!/bin/sh\necho useful-diagnostic >&2\nexit 7\n")
+
+	stdout, stderr, err := runCLIWithEnv(t, env, "test", "fail-sync", "--type", "after-sync")
+	if exitCode(err) != 1 || strings.Contains(stdout, "useful-diagnostic") || !strings.Contains(stderr, "useful-diagnostic") {
+		t.Fatalf("stdout=%s stderr=%s err=%v", stdout, stderr, err)
+	}
+}
+
+func TestHooksHistoryJSONWithoutDatabaseIsEmpty(t *testing.T) {
+	stdout, stderr, err := runCLI(t, "hooks", "history", "--json")
+	if err != nil || stderr != "" || !json.Valid([]byte(stdout)) || !strings.Contains(stdout, `"executions": []`) {
+		t.Fatalf("stdout=%s stderr=%s err=%v", stdout, stderr, err)
+	}
+}
+
+func TestSyncHookSchemaIsPublished(t *testing.T) {
+	stdout, stderr, err := runCLI(t, "schema", "sync-hook-payload")
+	if err != nil || stderr != "" || !json.Valid([]byte(stdout)) || !strings.Contains(stdout, `"cycle_id"`) {
 		t.Fatalf("stdout=%s stderr=%s err=%v", stdout, stderr, err)
 	}
 }

@@ -34,7 +34,7 @@ func runEvents() error {
 		return nil
 	}
 
-	database, err := db.Open(dbPath, true)
+	database, err := db.Open(dbPath, false)
 	if err != nil {
 		return err
 	}
@@ -117,7 +117,7 @@ func runEventDetail(eventID string) error {
 		return fmt.Errorf("no database")
 	}
 
-	database, err := db.Open(dbPath, true)
+	database, err := db.Open(dbPath, false)
 	if err != nil {
 		return err
 	}

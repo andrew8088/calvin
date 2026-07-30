@@ -18,14 +18,14 @@ func Diff(dbEvents []Event, apiEvents []Event, syncGen int64) []DiffResult {
 		seen[apiEvent.ID] = true
 
 		if apiEvent.Status == "cancelled" {
-			if _, exists := dbMap[apiEvent.ID]; exists {
+			if existing, exists := dbMap[apiEvent.ID]; exists && existing.Status != "cancelled" {
 				results = append(results, DiffResult{Type: DiffDeleted, Event: apiEvent})
 			}
 			continue
 		}
 
 		dbEvent, exists := dbMap[apiEvent.ID]
-		if !exists {
+		if !exists || dbEvent.Status == "cancelled" {
 			results = append(results, DiffResult{Type: DiffAdded, Event: apiEvent})
 			continue
 		}

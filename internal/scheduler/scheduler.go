@@ -151,14 +151,12 @@ func (s *Scheduler) fireHook(ctx context.Context, event calendar.Event, hookType
 		return
 	}
 
-	allHooks, err := hooks.Discover()
+	hookList, err := hooks.DiscoverType(hookType)
 	if err != nil {
 		log.Error("scheduler", fmt.Sprintf("Hook discovery failed: %v", err))
 		return
 	}
-
-	hookList, ok := allHooks[hookType]
-	if !ok || len(hookList) == 0 {
+	if len(hookList) == 0 {
 		return
 	}
 

@@ -114,7 +114,7 @@ func (s *Syncer) Sync(ctx context.Context, calendarID, syncToken string) ([]Even
 
 	srv, err := s.service(ctx)
 	if err != nil {
-		return nil, "", false, fmt.Errorf("creating calendar service: %w", err)
+		return nil, "", syncToken == "", fmt.Errorf("creating calendar service: %w", err)
 	}
 
 	var allEvents []Event
@@ -130,7 +130,7 @@ func (s *Syncer) Sync(ctx context.Context, calendarID, syncToken string) ([]Even
 			if isGoneError(err) {
 				return s.Sync(ctx, calendarID, "")
 			}
-			return nil, "", false, fmt.Errorf("fetching events: %w", err)
+			return nil, "", plan.fullSync, fmt.Errorf("fetching events: %w", err)
 		}
 
 		for _, item := range result.Items {

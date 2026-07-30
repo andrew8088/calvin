@@ -121,6 +121,25 @@ func TestDiscoverFrom_MissingTypeDir(t *testing.T) {
 	}
 }
 
+func TestDiscoverTypeFrom_IgnoresBrokenOtherType(t *testing.T) {
+	base := t.TempDir()
+	if err := os.WriteFile(filepath.Join(base, "before-event-start"), []byte("not a directory"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Mkdir(filepath.Join(base, "after-sync"), 0755); err != nil {
+		t.Fatal(err)
+	}
+	createHook(t, base, "after-sync", "report")
+
+	hookList, err := discoverTypeFrom(base, "after-sync")
+	if err != nil {
+		t.Fatalf("discoverTypeFrom: %v", err)
+	}
+	if len(hookList) != 1 || hookList[0].Name != "report" {
+		t.Fatalf("hooks = %#v", hookList)
+	}
+}
+
 func TestDiscoverFrom_HookPath(t *testing.T) {
 	base := setupHooksDir(t)
 	createHook(t, base, "on-event-start", "my-hook")
@@ -138,13 +157,13 @@ func TestDiscoverFrom_HookPath(t *testing.T) {
 }
 
 func TestValidTypes(t *testing.T) {
-	expected := map[string]bool{"before-event-start": true, "on-event-start": true, "on-event-end": true}
+	expected := map[string]bool{"before-event-start": true, "on-event-start": true, "on-event-end": true, "after-sync": true}
 	for _, vt := range ValidTypes {
 		if !expected[vt] {
 			t.Errorf("unexpected valid type: %q", vt)
 		}
 	}
-	if len(ValidTypes) != 3 {
-		t.Errorf("expected 3 valid types, got %d", len(ValidTypes))
+	if len(ValidTypes) != 4 {
+		t.Errorf("expected 4 valid types, got %d", len(ValidTypes))
 	}
 }

@@ -135,6 +135,7 @@ sequenceDiagram
     participant G as Google Calendar API
     participant C as calendar.Syncer
     participant S as Scheduler
+    participant H as after-sync hooks
 
     D->>DB: Get current sync generation
     loop for each configured calendar
@@ -150,6 +151,8 @@ sequenceDiagram
     D->>DB: Delete stale rows for calendars that full-synced
     D->>S: ProcessDiff(allDiffs)
     D->>S: ScheduleFromDB()
+    D->>D: Freeze SyncHookPayload
+    D->>H: Run discovered hooks and wait for completion
 ```
 
 ### Important details
@@ -162,6 +165,8 @@ sequenceDiagram
 - Events are normalized before they touch the rest of the system.
 - Diffing happens before upsert so the scheduler can distinguish added, modified, and deleted events.
 - Full-sync cleanup removes rows whose `sync_generation` is older than the current generation for that calendar.
+- Every attempted cycle produces a `success`, `degraded`, or `failed` lifecycle payload after scheduling has been attempted.
+- `after-sync` hooks run once per cycle, including degraded and failed cycles. Their own failures do not change the frozen cycle outcome.
 
 ## Event Normalization
 
@@ -221,6 +226,7 @@ erDiagram
     HOOK_EXECUTIONS {
         int id PK
         text event_id
+        text cycle_id
         text hook_name
         text hook_type
         text status
@@ -230,14 +236,14 @@ erDiagram
         text executed_at
     }
 
-    EVENTS ||--o{ HOOK_EXECUTIONS : "event_id"
+    EVENTS ||--o{ HOOK_EXECUTIONS : "event_id when present"
 ```
 
 ### Why the DB matters architecturally
 
 - `events` is the shared truth between sync, scheduling, and read-only CLI commands.
 - `sync_state` makes incremental sync possible on a per-calendar basis.
-- `hook_executions` provides observability and deduplication.
+- `hook_executions` provides unified event and cycle hook observability. Each row has exactly one non-empty `event_id` or `cycle_id`.
 
 `internal/db` also owns schema migrations and transaction boundaries. The daemon writes events and sync tokens inside a single transaction per calendar sync.
 
@@ -272,7 +278,7 @@ Discovery is filesystem-based:
 - non-executable files are skipped
 - hooks are sorted by name for deterministic ordering
 
-At fire time, the scheduler rescans the hooks directory and selects the scripts for the fired hook type. This means hook changes can take effect without restarting the daemon.
+At fire time, the scheduler rescans the event-hook directories and selects the scripts for the fired hook type. The daemon separately rescans `after-sync` at the end of every cycle. This means hook changes can take effect without restarting the daemon.
 
 ### Execution flow
 
@@ -308,6 +314,20 @@ Execution safeguards in `internal/hooks/execute.go`:
 - panic recovery in the Go executor goroutine
 
 Deduplication is intentionally narrow: a hook is skipped only if the same `(event_id, hook_name, hook_type)` already has a `success` row in `hook_executions`. Failed or timed-out hooks do not count as already executed.
+
+### After-sync runtime contract
+
+After persistence, stale cleanup, diff processing, and scheduler rebuilding have all been attempted, the daemon freezes a versioned `SyncHookPayload` and runs every discovered `after-sync` script. The payload contains a cryptographically random cycle ID, trigger, UTC timing, outcome, ordered per-calendar results, active-view change totals, and sanitized structured errors.
+
+Each `after-sync` hook gets JSON on `stdin` plus:
+
+- `CALVIN_CYCLE_ID`
+- `CALVIN_HOOK_TYPE`
+- `CALVIN_CONFIG_DIR`
+- `CALVIN_DATA_DIR`
+- `CALVIN_SYNC_FILE` pointing to a temp file with the same JSON payload
+
+The scripts share the event hooks' timeout, concurrency, and output limits. Scripts in a cycle run concurrently within that limit, and the daemon waits for the batch. Each script receives one attempt per cycle without deduplication or automatic retry; results are stored with `cycle_id`.
 
 ## Read Path vs Write Path
 

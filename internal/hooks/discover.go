@@ -16,63 +16,72 @@ type Hook struct {
 	Path string
 }
 
-var ValidTypes = []string{"before-event-start", "on-event-start", "on-event-end"}
+var ValidTypes = []string{"before-event-start", "on-event-start", "on-event-end", "after-sync"}
+
+func IsValidType(hookType string) bool {
+	for _, validType := range ValidTypes {
+		if hookType == validType {
+			return true
+		}
+	}
+	return false
+}
 
 func Discover() (map[string][]Hook, error) {
 	return DiscoverFrom(config.HooksDir())
 }
 
+func DiscoverType(hookType string) ([]Hook, error) {
+	return discoverTypeFrom(config.HooksDir(), hookType)
+}
+
 func DiscoverFrom(baseDir string) (map[string][]Hook, error) {
 	result := make(map[string][]Hook)
-	log := logging.Get()
 
 	for _, hookType := range ValidTypes {
-		dir := filepath.Join(baseDir, hookType)
-		entries, err := os.ReadDir(dir)
+		hookList, err := discoverTypeFrom(baseDir, hookType)
 		if err != nil {
-			if os.IsNotExist(err) {
-				continue
-			}
 			return nil, err
 		}
-
-		var hooks []Hook
-		for _, entry := range entries {
-			if entry.IsDir() {
-				continue
-			}
-			if strings.HasPrefix(entry.Name(), ".") {
-				continue
-			}
-
-			path := filepath.Join(dir, entry.Name())
-			info, err := entry.Info()
-			if err != nil {
-				continue
-			}
-
-			if info.Mode()&0111 == 0 {
-				log.Warn("hooks", "Skipping non-executable hook: "+path+". Fix: chmod +x "+path)
-				continue
-			}
-
-			hooks = append(hooks, Hook{
-				Name: entry.Name(),
-				Type: hookType,
-				Path: path,
-			})
-		}
-
-		sort.Slice(hooks, func(i, j int) bool {
-			return hooks[i].Name < hooks[j].Name
-		})
-
-		if len(hooks) > 0 {
-			result[hookType] = hooks
+		if len(hookList) > 0 {
+			result[hookType] = hookList
 		}
 	}
 
 	return result, nil
+}
+
+func discoverTypeFrom(baseDir, hookType string) ([]Hook, error) {
+	dir := filepath.Join(baseDir, hookType)
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return nil, nil
+		}
+		return nil, err
+	}
+
+	var hookList []Hook
+	for _, entry := range entries {
+		if entry.IsDir() || strings.HasPrefix(entry.Name(), ".") {
+			continue
+		}
+
+		path := filepath.Join(dir, entry.Name())
+		info, err := entry.Info()
+		if err != nil {
+			continue
+		}
+		if info.Mode()&0111 == 0 {
+			logging.Get().Warn("hooks", "Skipping non-executable hook: "+path+". Fix: chmod +x "+path)
+			continue
+		}
+
+		hookList = append(hookList, Hook{Name: entry.Name(), Type: hookType, Path: path})
+	}
+
+	sort.Slice(hookList, func(i, j int) bool { return hookList[i].Name < hookList[j].Name })
+	return hookList, nil
 }
 
 func CountByType() (map[string]int, error) {

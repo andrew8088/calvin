@@ -39,12 +39,17 @@ type commandAnnotations struct {
 var commandCatalogAnnotations = map[string]commandAnnotations{
 	"commands":   {OutputModes: []string{"text", "json"}, ExitCodes: map[int]string{0: "success", 1: "failure"}},
 	"describe":   {Args: []string{"command-path"}, OutputModes: []string{"text", "json"}, ExitCodes: map[int]string{0: "success", 2: "unknown command path"}},
-	"schema":     {Args: []string{"schema-name"}, OutputModes: []string{"text", "json"}, ExitCodes: map[int]string{0: "success", 2: "unknown schema"}, SchemaRefs: []string{"hook-payload", "command-result"}},
+	"schema":     {Args: []string{"schema-name"}, OutputModes: []string{"text", "json"}, ExitCodes: map[int]string{0: "success", 2: "unknown schema"}, SchemaRefs: []string{"hook-payload", "sync-hook-payload", "command-result"}},
 	"auth":       {OutputModes: []string{"text", "json"}, MutatesState: true, ExitCodes: map[int]string{0: "success", 1: "failure"}},
 	"doctor":     {OutputModes: []string{"text", "json"}, ExitCodes: map[int]string{0: "success", 1: "failure"}},
 	"events":     {Args: []string{"event-id"}, OutputModes: []string{"text", "json"}, ExitCodes: map[int]string{0: "success", 1: "failure"}},
 	"free":       {OutputModes: []string{"text", "json"}, ExitCodes: map[int]string{0: "success", 1: "failure"}},
 	"hooks list": {OutputModes: []string{"text", "json"}, ExitCodes: map[int]string{0: "success", 1: "failure"}, SchemaRefs: []string{"command-result"}},
+	"hooks history": {
+		OutputModes: []string{"text", "json"},
+		ExitCodes:   map[int]string{0: "success", 1: "failure", 2: "usage error"},
+		SchemaRefs:  []string{"command-result"},
+	},
 	"hooks new": {
 		Args:         []string{"type", "name"},
 		OutputModes:  []string{"text", "json"},
@@ -52,7 +57,7 @@ var commandCatalogAnnotations = map[string]commandAnnotations{
 		ExitCodes:    map[int]string{0: "success", 1: "failure", 2: "usage error"},
 		SchemaRefs:   []string{"command-result"},
 	},
-	"hooks schema": {OutputModes: []string{"text", "json"}, ExitCodes: map[int]string{0: "success", 1: "failure"}, SchemaRefs: []string{"hook-payload"}},
+	"hooks schema": {OutputModes: []string{"text", "json"}, ExitCodes: map[int]string{0: "success", 1: "failure"}, SchemaRefs: []string{"hook-payload", "sync-hook-payload"}},
 	"ignore": {
 		OutputModes: []string{"text", "json"},
 		EnvVars:     []string{"CALVIN_EVENT_FILE"},

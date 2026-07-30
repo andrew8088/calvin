@@ -272,7 +272,7 @@ func (d *DB) DeleteStaleSyncGenerationForCalendar(calendarID string, currentGen 
 	var deleted []string
 	err := d.withConn(context.Background(), func(conn *sqlite.Conn) error {
 		return sqlitex.ExecuteTransient(conn, `
-			SELECT id FROM events WHERE calendar_id = ? AND sync_generation < ?
+			SELECT id FROM events WHERE calendar_id = ? AND sync_generation < ? AND status != 'cancelled'
 		`, &sqlitex.ExecOptions{
 			Args: []any{calendarID, currentGen},
 			ResultFunc: func(stmt *sqlite.Stmt) error {
@@ -284,15 +284,13 @@ func (d *DB) DeleteStaleSyncGenerationForCalendar(calendarID string, currentGen 
 	if err != nil {
 		return nil, err
 	}
-	if len(deleted) > 0 {
-		err = d.withConn(context.Background(), func(conn *sqlite.Conn) error {
-			return sqlitex.ExecuteTransient(conn, `
-				DELETE FROM events WHERE calendar_id = ? AND sync_generation < ?
-			`, &sqlitex.ExecOptions{
-				Args: []any{calendarID, currentGen},
-			})
+	err = d.withConn(context.Background(), func(conn *sqlite.Conn) error {
+		return sqlitex.ExecuteTransient(conn, `
+			DELETE FROM events WHERE calendar_id = ? AND sync_generation < ?
+		`, &sqlitex.ExecOptions{
+			Args: []any{calendarID, currentGen},
 		})
-	}
+	})
 	return deleted, err
 }
 
@@ -339,12 +337,20 @@ func (d *DB) GetSyncGeneration() (int64, error) {
 }
 
 func (d *DB) RecordHookExecution(eventID, hookName, hookType, status, stdout, stderr string, durationMs int64) error {
+	return d.recordHookExecution(eventID, "", hookName, hookType, status, stdout, stderr, durationMs)
+}
+
+func (d *DB) RecordSyncHookExecution(cycleID, hookName, status, stdout, stderr string, durationMs int64) error {
+	return d.recordHookExecution("", cycleID, hookName, "after-sync", status, stdout, stderr, durationMs)
+}
+
+func (d *DB) recordHookExecution(eventID, cycleID, hookName, hookType, status, stdout, stderr string, durationMs int64) error {
 	return d.withConn(context.Background(), func(conn *sqlite.Conn) error {
 		return sqlitex.ExecuteTransient(conn, `
-		INSERT INTO hook_executions (event_id, hook_name, hook_type, status, stdout, stderr, duration_ms, executed_at)
-		VALUES (?, ?, ?, ?, ?, ?, ?, datetime('now'))
+		INSERT INTO hook_executions (event_id, cycle_id, hook_name, hook_type, status, stdout, stderr, duration_ms, executed_at)
+		VALUES (NULLIF(?, ''), NULLIF(?, ''), ?, ?, ?, ?, ?, ?, datetime('now'))
 	`, &sqlitex.ExecOptions{
-			Args: []any{eventID, hookName, hookType, status, stdout, stderr, durationMs},
+			Args: []any{eventID, cycleID, hookName, hookType, status, stdout, stderr, durationMs},
 		})
 	})
 }
@@ -371,22 +377,30 @@ func (d *DB) GetHookExecutions(eventID string) ([]HookExecution, error) {
 	var execs []HookExecution
 	err := d.withConn(context.Background(), func(conn *sqlite.Conn) error {
 		return sqlitex.ExecuteTransient(conn, `
-			SELECT event_id, hook_name, hook_type, status, stdout, stderr, duration_ms, executed_at
+			SELECT id, event_id, cycle_id, hook_name, hook_type, status, stdout, stderr, duration_ms, executed_at
 			FROM hook_executions WHERE event_id = ?
-			ORDER BY executed_at DESC
+			ORDER BY executed_at DESC, id DESC
 		`, &sqlitex.ExecOptions{
 			Args: []any{eventID},
 			ResultFunc: func(stmt *sqlite.Stmt) error {
-				execs = append(execs, HookExecution{
-					EventID:    stmt.ColumnText(0),
-					HookName:   stmt.ColumnText(1),
-					HookType:   stmt.ColumnText(2),
-					Status:     stmt.ColumnText(3),
-					Stdout:     stmt.ColumnText(4),
-					Stderr:     stmt.ColumnText(5),
-					DurationMs: stmt.ColumnInt64(6),
-					ExecutedAt: stmt.ColumnText(7),
-				})
+				execs = append(execs, scanHookExecution(stmt))
+				return nil
+			},
+		})
+	})
+	return execs, err
+}
+
+func (d *DB) ListHookExecutions(hookType string, limit int) ([]HookExecution, error) {
+	var execs []HookExecution
+	err := d.withConn(context.Background(), func(conn *sqlite.Conn) error {
+		query := `SELECT id, event_id, cycle_id, hook_name, hook_type, status, stdout, stderr, duration_ms, executed_at
+			FROM hook_executions WHERE (? = '' OR hook_type = ?)
+			ORDER BY executed_at DESC, id DESC LIMIT ?`
+		return sqlitex.ExecuteTransient(conn, query, &sqlitex.ExecOptions{
+			Args: []any{hookType, hookType, limit},
+			ResultFunc: func(stmt *sqlite.Stmt) error {
+				execs = append(execs, scanHookExecution(stmt))
 				return nil
 			},
 		})
@@ -517,14 +531,41 @@ func (d *DB) IntegrityCheck() error {
 }
 
 type HookExecution struct {
-	EventID    string
-	HookName   string
-	HookType   string
-	Status     string
-	Stdout     string
-	Stderr     string
-	DurationMs int64
-	ExecutedAt string
+	ID         int64  `json:"id"`
+	EventID    string `json:"event_id,omitempty"`
+	CycleID    string `json:"cycle_id,omitempty"`
+	HookName   string `json:"hook_name"`
+	HookType   string `json:"hook_type"`
+	Status     string `json:"status"`
+	Stdout     string `json:"stdout"`
+	Stderr     string `json:"stderr"`
+	DurationMs int64  `json:"duration_ms"`
+	ExecutedAt string `json:"executed_at"`
+}
+
+func scanHookExecution(stmt *sqlite.Stmt) HookExecution {
+	return HookExecution{
+		ID:         stmt.ColumnInt64(0),
+		EventID:    stmt.ColumnText(1),
+		CycleID:    stmt.ColumnText(2),
+		HookName:   stmt.ColumnText(3),
+		HookType:   stmt.ColumnText(4),
+		Status:     stmt.ColumnText(5),
+		Stdout:     stmt.ColumnText(6),
+		Stderr:     stmt.ColumnText(7),
+		DurationMs: stmt.ColumnInt64(8),
+		ExecutedAt: normalizeSQLiteTime(stmt.ColumnText(9)),
+	}
+}
+
+func normalizeSQLiteTime(value string) string {
+	for _, layout := range []string{"2006-01-02 15:04:05", time.RFC3339Nano} {
+		parsed, err := time.Parse(layout, value)
+		if err == nil {
+			return parsed.UTC().Format(time.RFC3339)
+		}
+	}
+	return value
 }
 
 func scanEvent(stmt *sqlite.Stmt) (calendar.Event, error) {

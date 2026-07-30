@@ -37,11 +37,19 @@ type Result struct {
 	HookName   string
 	HookType   string
 	EventID    string
+	CycleID    string
 	Status     string
 	Stdout     string
 	Stderr     string
 	DurationMs int64
+	ExitCode   int
 	Err        error
+}
+
+type executionSubject struct {
+	eventID string
+	cycleID string
+	fileEnv string
 }
 
 func (e *Executor) FireHooks(ctx context.Context, event calendar.Event, hookType string, hooks []Hook, prev, next *calendar.Event) []Result {
@@ -73,7 +81,7 @@ func (e *Executor) FireHooks(ctx context.Context, event calendar.Event, hookType
 					}
 				}
 			}()
-			results[idx] = e.executeOne(ctx, h, hookType, event.ID, payloadBytes)
+			results[idx] = e.executeOne(ctx, h, hookType, executionSubject{eventID: event.ID, fileEnv: "CALVIN_EVENT_FILE"}, payloadBytes, true)
 		}(i, hook)
 	}
 
@@ -81,15 +89,48 @@ func (e *Executor) FireHooks(ctx context.Context, event calendar.Event, hookType
 	return results
 }
 
-func (e *Executor) executeOne(ctx context.Context, hook Hook, hookType, eventID string, payload []byte) Result {
+func (e *Executor) FireSyncHooks(ctx context.Context, payload calendar.SyncHookPayload, hookList []Hook) []Result {
+	payloadBytes, err := json.Marshal(payload)
+	if err != nil {
+		logging.Get().Error("hooks", fmt.Sprintf("failed to marshal after-sync payload: %v", err))
+		return nil
+	}
+
+	var wg sync.WaitGroup
+	results := make([]Result, len(hookList))
+	for i, hook := range hookList {
+		wg.Add(1)
+		go func(idx int, h Hook) {
+			defer wg.Done()
+			defer func() {
+				if r := recover(); r != nil {
+					logging.Get().Error("hooks", fmt.Sprintf("panic in hook %s: %v", h.Name, r))
+					results[idx] = Result{
+						HookName: h.Name,
+						HookType: "after-sync",
+						CycleID:  payload.CycleID,
+						Status:   "failed",
+						Stderr:   fmt.Sprintf("panic: %v", r),
+						ExitCode: -1,
+					}
+				}
+			}()
+			results[idx] = e.executeOne(ctx, h, "after-sync", executionSubject{cycleID: payload.CycleID, fileEnv: "CALVIN_SYNC_FILE"}, payloadBytes, true)
+		}(i, hook)
+	}
+	wg.Wait()
+	return results
+}
+
+func (e *Executor) executeOne(ctx context.Context, hook Hook, hookType string, subject executionSubject, payload []byte, persist bool) Result {
 	log := logging.Get()
 
-	eventFile := ""
+	contextFile := ""
 	cleanup := func() {}
 	if path, done, err := WriteEventContextFile(payload); err != nil {
 		log.Warn("hooks", fmt.Sprintf("failed to create event context file for %s: %v", hook.Name, err))
 	} else {
-		eventFile = path
+		contextFile = path
 		cleanup = done
 	}
 	defer cleanup()
@@ -97,30 +138,34 @@ func (e *Executor) executeOne(ctx context.Context, hook Hook, hookType, eventID 
 	select {
 	case e.semaphore <- struct{}{}:
 		defer func() { <-e.semaphore }()
-	case <-time.After(time.Duration(e.cfg.HookTimeoutSeconds) * time.Second):
-		log.Warn("hooks", fmt.Sprintf("semaphore acquire timeout for %s, skipping", hook.Name))
+	case <-ctx.Done():
+		log.Warn("hooks", fmt.Sprintf("hook canceled while waiting to run: %s", hook.Name))
 		return Result{
 			HookName: hook.Name,
 			HookType: hookType,
-			EventID:  eventID,
+			EventID:  subject.eventID,
+			CycleID:  subject.cycleID,
 			Status:   "skipped",
-			Stderr:   "semaphore acquire timeout",
+			Stderr:   ctx.Err().Error(),
+			ExitCode: -1,
 		}
 	}
 
-	e.dbmu.Lock()
-	executed, err := e.database.HasHookExecuted(eventID, hook.Name, hookType)
-	e.dbmu.Unlock()
-	if err != nil {
-		log.Error("hooks", fmt.Sprintf("dedup check failed for %s: %v", hook.Name, err))
-	}
-	if executed {
-		return Result{
-			HookName: hook.Name,
-			HookType: hookType,
-			EventID:  eventID,
-			Status:   "skipped",
-			Stderr:   "already executed",
+	if persist && subject.eventID != "" {
+		e.dbmu.Lock()
+		executed, err := e.database.HasHookExecuted(subject.eventID, hook.Name, hookType)
+		e.dbmu.Unlock()
+		if err != nil {
+			log.Error("hooks", fmt.Sprintf("dedup check failed for %s: %v", hook.Name, err))
+		}
+		if executed {
+			return Result{
+				HookName: hook.Name,
+				HookType: hookType,
+				EventID:  subject.eventID,
+				Status:   "skipped",
+				Stderr:   "already executed",
+			}
 		}
 	}
 
@@ -131,7 +176,7 @@ func (e *Executor) executeOne(ctx context.Context, hook Hook, hookType, eventID 
 	cmd := exec.CommandContext(ctx, hook.Path)
 	cmd.Stdin = bytes.NewReader(payload)
 	cmd.Dir = config.ConfigDir()
-	cmd.Env = buildEnv(eventID, hookType, eventFile)
+	cmd.Env = buildEnv(subject, hookType, contextFile)
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 	cmd.Cancel = func() error {
 		return syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
@@ -143,64 +188,103 @@ func (e *Executor) executeOne(ctx context.Context, hook Hook, hookType, eventID 
 	cmd.Stderr = &limitedWriter{buf: &stderrBuf, max: e.cfg.HookOutputMaxBytes}
 
 	start := time.Now()
-	err = cmd.Run()
+	err := cmd.Run()
 	duration := time.Since(start)
 	durationMs := duration.Milliseconds()
 
 	result := Result{
 		HookName:   hook.Name,
 		HookType:   hookType,
-		EventID:    eventID,
+		EventID:    subject.eventID,
+		CycleID:    subject.cycleID,
 		DurationMs: durationMs,
+		ExitCode:   -1,
 	}
 
 	stdout := stdoutBuf.String()
 	stderr := stderrBuf.String()
-	if len(stdout) >= e.cfg.HookOutputMaxBytes {
-		stdout = stdout[:e.cfg.HookOutputMaxBytes-len("[truncated]")] + "[truncated]"
-	}
-	if len(stderr) >= e.cfg.HookOutputMaxBytes {
-		stderr = stderr[:e.cfg.HookOutputMaxBytes-len("[truncated]")] + "[truncated]"
-	}
+	stdout = markTruncated(stdout, e.cfg.HookOutputMaxBytes)
+	stderr = markTruncated(stderr, e.cfg.HookOutputMaxBytes)
 	result.Stdout = stdout
 	result.Stderr = stderr
 
 	if ctx.Err() != nil {
 		result.Status = "timeout"
 		result.Err = fmt.Errorf("hook timed out after %s", timeout)
-		log.HookEvent(logging.LevelWarn, hook.Name, hookType, eventID, "timeout",
-			fmt.Sprintf("Hook timed out after %dms", durationMs), durationMs)
+		if persist {
+			log.HookEvent(logging.LevelWarn, hook.Name, hookType, subjectIdentity(subject), "timeout",
+				fmt.Sprintf("Hook timed out after %dms", durationMs), durationMs)
+		}
 	} else if err != nil {
 		result.Status = "failed"
 		result.Err = err
-		log.HookEvent(logging.LevelError, hook.Name, hookType, eventID, "failed",
-			fmt.Sprintf("Hook failed: %v", err), durationMs)
+		result.ExitCode = -1
+		if exitErr, ok := err.(*exec.ExitError); ok {
+			result.ExitCode = exitErr.ExitCode()
+		}
+		if persist {
+			log.HookEvent(logging.LevelError, hook.Name, hookType, subjectIdentity(subject), "failed",
+				fmt.Sprintf("Hook failed: %v", err), durationMs)
+		}
 	} else {
 		result.Status = "success"
-		log.HookEvent(logging.LevelInfo, hook.Name, hookType, eventID, "success",
-			fmt.Sprintf("Hook completed in %dms", durationMs), durationMs)
+		result.ExitCode = 0
+		if persist {
+			log.HookEvent(logging.LevelInfo, hook.Name, hookType, subjectIdentity(subject), "success",
+				fmt.Sprintf("Hook completed in %dms", durationMs), durationMs)
+		}
 	}
 
-	e.dbmu.Lock()
-	dbErr := e.database.RecordHookExecution(eventID, hook.Name, hookType, result.Status, result.Stdout, result.Stderr, durationMs)
-	e.dbmu.Unlock()
-	if dbErr != nil {
-		log.Error("hooks", fmt.Sprintf("failed to record hook execution: %v", dbErr))
+	if persist {
+		e.dbmu.Lock()
+		var dbErr error
+		if subject.cycleID != "" {
+			dbErr = e.database.RecordSyncHookExecution(subject.cycleID, hook.Name, result.Status, result.Stdout, result.Stderr, durationMs)
+		} else {
+			dbErr = e.database.RecordHookExecution(subject.eventID, hook.Name, hookType, result.Status, result.Stdout, result.Stderr, durationMs)
+		}
+		e.dbmu.Unlock()
+		if dbErr != nil {
+			log.Error("hooks", fmt.Sprintf("failed to record hook execution: %v", dbErr))
+		}
 	}
 
 	return result
 }
 
-func buildEnv(eventID, hookType, eventFile string) []string {
+func markTruncated(output string, limit int) string {
+	if len(output) < limit {
+		return output
+	}
+	const marker = "[truncated]"
+	if limit <= len(marker) {
+		return marker[:limit]
+	}
+	return output[:limit-len(marker)] + marker
+}
+
+func subjectIdentity(subject executionSubject) string {
+	if subject.cycleID != "" {
+		return subject.cycleID
+	}
+	return subject.eventID
+}
+
+func buildEnv(subject executionSubject, hookType, contextFile string) []string {
 	env := os.Environ()
 	env = append(env,
-		"CALVIN_EVENT_ID="+eventID,
 		"CALVIN_HOOK_TYPE="+hookType,
 		"CALVIN_CONFIG_DIR="+config.ConfigDir(),
 		"CALVIN_DATA_DIR="+config.DataDir(),
 	)
-	if eventFile != "" {
-		env = append(env, "CALVIN_EVENT_FILE="+eventFile)
+	if subject.eventID != "" {
+		env = append(env, "CALVIN_EVENT_ID="+subject.eventID)
+	}
+	if subject.cycleID != "" {
+		env = append(env, "CALVIN_CYCLE_ID="+subject.cycleID)
+	}
+	if contextFile != "" {
+		env = append(env, subject.fileEnv+"="+contextFile)
 	}
 
 	hasPath := false
@@ -244,31 +328,11 @@ func (w *limitedWriter) Write(p []byte) (n int, err error) {
 	return len(p), err
 }
 
-func RunTest(hookPath string, payload []byte) (string, string, int, error) {
-	eventFile, cleanup, err := WriteEventContextFile(payload)
-	if err != nil {
-		return "", "", -1, fmt.Errorf("create event context file: %w", err)
+func RunTest(ctx context.Context, cfg *config.Config, hook Hook, subjectID string, payload []byte) Result {
+	subject := executionSubject{eventID: subjectID, fileEnv: "CALVIN_EVENT_FILE"}
+	if hook.Type == "after-sync" {
+		subject = executionSubject{cycleID: subjectID, fileEnv: "CALVIN_SYNC_FILE"}
 	}
-	defer cleanup()
-
-	cmd := exec.Command(hookPath)
-	cmd.Stdin = bytes.NewReader(payload)
-	cmd.Dir = config.ConfigDir()
-	cmd.Env = buildEnv("test-event", "test", eventFile)
-
-	var stdoutBuf, stderrBuf bytes.Buffer
-	cmd.Stdout = &stdoutBuf
-	cmd.Stderr = &stderrBuf
-
-	err = cmd.Run()
-	exitCode := 0
-	if err != nil {
-		if exitErr, ok := err.(*exec.ExitError); ok {
-			exitCode = exitErr.ExitCode()
-		} else {
-			return "", "", -1, err
-		}
-	}
-
-	return stdoutBuf.String(), stderrBuf.String(), exitCode, nil
+	executor := NewExecutor(cfg, nil)
+	return executor.executeOne(ctx, hook, hook.Type, subject, payload, false)
 }

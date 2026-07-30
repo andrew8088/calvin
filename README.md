@@ -27,15 +27,16 @@ Calvin requests read-only access to your calendar. It never creates, modifies, o
 
 ## How it works
 
-Calvin runs as a local daemon that syncs your Google Calendar every 60 seconds. When events approach, start, or end, it fires shell scripts you define.
+Calvin runs as a local daemon that syncs your Google Calendar every 60 seconds. When events approach, start, or end, or when a sync cycle completes, it fires shell scripts you define.
 
-Three hook types:
+Four hook types:
 
 | Hook Type     | When it fires                        |
 |---------------|--------------------------------------|
 | `before-event-start`   | N minutes before the event starts    |
 | `on-event-start` | When the event starts                |
 | `on-event-end`   | When the event ends                  |
+| `after-sync`     | After each complete sync cycle       |
 
 Hooks receive event data as JSON on stdin:
 
@@ -48,7 +49,7 @@ LINK=$(echo "$INPUT" | jq -r '.meeting_link // empty')
 osascript -e "display notification \"$TITLE\" with title \"Calvin\""
 ```
 
-Hooks also receive `previous_event` and `next_event` with adjacent event details (or `null`). Run `calvin hooks schema` to see all available JSON fields.
+Event hooks also receive `previous_event` and `next_event` with adjacent event details (or `null`). `after-sync` hooks receive a dedicated cycle payload with outcome, trigger, timing, per-calendar results, change totals, and errors. Run `calvin hooks schema` or `calvin hooks schema after-sync` to see the available JSON fields.
 
 ## Commands
 
@@ -70,6 +71,7 @@ calvin schema        Print machine-readable schemas
 calvin hooks list    List all discovered hooks
 calvin hooks new     Create a new hook from template
 calvin hooks schema  Print the JSON input schema
+calvin hooks history Show hook execution history
 calvin match         Assert hook event matches filters
 calvin ignore        Assert hook event matches ignore filters
 calvin test <hook>   Test a hook with real or mock event data
@@ -93,6 +95,7 @@ Examples:
 calvin commands --json
 calvin describe hooks new --json
 calvin schema hook-payload
+calvin schema sync-hook-payload
 calvin version --json
 calvin events --json
 calvin events abc123 --json
@@ -141,9 +144,18 @@ Notes:
 calvin hooks new before-event-start my-notifier
 ```
 
-This creates a hook at `~/.config/calvin/hooks/before-event-start/my-notifier` with a starter template. Edit it, and Calvin picks it up on the next sync cycle (no restart needed).
+This creates a hook at `~/.config/calvin/hooks/before-event-start/my-notifier` with a starter template. Edit it, and Calvin picks it up the next time that hook type fires (no restart needed).
 
-Hooks must be executable (`chmod +x`). Calvin discovers hooks by scanning the hooks directory every sync cycle.
+Hooks must be executable (`chmod +x`). Calvin discovers event hooks when their timers fire and `after-sync` hooks at the end of every sync cycle.
+
+Create and test an `after-sync` hook with:
+
+```bash
+calvin hooks new after-sync report-sync
+calvin test --type after-sync report-sync
+```
+
+`after-sync` receives JSON on stdin and sets `CALVIN_CYCLE_ID`, `CALVIN_HOOK_TYPE`, and `CALVIN_SYNC_FILE`. Use `jq` to branch on fields such as `.outcome` or `.trigger`; `calvin match` and `calvin ignore` remain event-only. Review executions with `calvin hooks history --type after-sync`.
 
 ### In-script filtering (no extra config)
 

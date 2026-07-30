@@ -3,11 +3,14 @@ package db
 import (
 	"context"
 	"fmt"
+	"path/filepath"
 	"sync"
 	"testing"
 	"time"
 
 	"github.com/andrew8088/calvin/internal/calendar"
+	"zombiezen.com/go/sqlite"
+	"zombiezen.com/go/sqlite/sqlitex"
 )
 
 func openTestDB(t *testing.T) *DB {
@@ -463,6 +466,77 @@ func TestGetHookExecutions(t *testing.T) {
 	}
 	if len(execs) != 2 {
 		t.Fatalf("expected 2 executions, got %d", len(execs))
+	}
+}
+
+func TestSyncHookExecutionAndUnifiedHistory(t *testing.T) {
+	d := openTestDB(t)
+
+	if err := d.RecordSyncHookExecution("00000000000000000000000000000001", "notify", "failed", "out", "err", 25); err != nil {
+		t.Fatalf("RecordSyncHookExecution: %v", err)
+	}
+	execs, err := d.ListHookExecutions("after-sync", 20)
+	if err != nil {
+		t.Fatalf("ListHookExecutions: %v", err)
+	}
+	if len(execs) != 1 || execs[0].CycleID == "" || execs[0].EventID != "" {
+		t.Fatalf("executions = %#v, want one cycle execution", execs)
+	}
+	if _, err := time.Parse(time.RFC3339, execs[0].ExecutedAt); err != nil {
+		t.Fatalf("executed_at = %q, want RFC3339: %v", execs[0].ExecutedAt, err)
+	}
+}
+
+func TestHookExecutionRequiresExactlyOneIdentity(t *testing.T) {
+	d := openTestDB(t)
+	if err := d.RecordHookExecution("", "notify", "before-event-start", "success", "", "", 1); err == nil {
+		t.Fatal("RecordHookExecution with empty event ID succeeded")
+	}
+	if err := d.RecordSyncHookExecution("", "notify", "success", "", "", 1); err == nil {
+		t.Fatal("RecordSyncHookExecution with empty cycle ID succeeded")
+	}
+}
+
+func TestHookCycleIdentityMigrationPreservesEventHistory(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "calvin.db")
+	conn, err := sqlite.OpenConn(path, sqlite.OpenReadWrite|sqlite.OpenCreate)
+	if err != nil {
+		t.Fatal(err)
+	}
+	err = sqlitex.ExecuteScript(conn, `
+		CREATE TABLE schema_version (version INTEGER NOT NULL);
+		INSERT INTO schema_version (version) VALUES (1), (2), (3);
+		CREATE TABLE hook_executions (
+			id INTEGER PRIMARY KEY AUTOINCREMENT,
+			event_id TEXT NOT NULL,
+			hook_name TEXT NOT NULL,
+			hook_type TEXT NOT NULL,
+			status TEXT NOT NULL,
+			stdout TEXT NOT NULL DEFAULT '',
+			stderr TEXT NOT NULL DEFAULT '',
+			duration_ms INTEGER NOT NULL DEFAULT 0,
+			executed_at TEXT NOT NULL DEFAULT (datetime('now'))
+		);
+		INSERT INTO hook_executions
+			(event_id, hook_name, hook_type, status, stdout, stderr, duration_ms, executed_at)
+		VALUES ('evt-old', 'notify', 'on-event-start', 'success', 'kept', '', 42, '2026-04-17 12:00:00');
+	`, nil)
+	closeErr := conn.Close()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if closeErr != nil {
+		t.Fatal(closeErr)
+	}
+
+	d, err := Open(path, false)
+	if err != nil {
+		t.Fatalf("Open migrated database: %v", err)
+	}
+	defer d.Close()
+	execs, err := d.GetHookExecutions("evt-old")
+	if err != nil || len(execs) != 1 || execs[0].Stdout != "kept" || execs[0].CycleID != "" {
+		t.Fatalf("executions = %#v, err = %v", execs, err)
 	}
 }
 

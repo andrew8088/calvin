@@ -17,6 +17,7 @@ import (
 )
 
 var testEventID string
+var testHookType string
 
 var testCmd = &cobra.Command{
 	Use:     "test <hook-name>",
@@ -30,12 +31,17 @@ var testCmd = &cobra.Command{
 
 func init() {
 	testCmd.Flags().StringVar(&testEventID, "event", "", "Use a specific event ID from cache")
+	testCmd.Flags().StringVar(&testHookType, "type", "", "Hook type when names are ambiguous")
 }
 
 func runTest(hookName string) error {
-	hookPath, hookType, err := findHook(hookName)
+	hook, err := findHook(hookName, testHookType)
 	if err != nil {
 		return err
+	}
+	hookType := hook.Type
+	if hookType == "after-sync" && testEventID != "" {
+		return newExitError(2, "test", "invalid_flag", "--event cannot be used with after-sync hooks", nil, nil)
 	}
 
 	payload, payloadSource, err := buildTestPayload(hookType)
@@ -51,75 +57,118 @@ func runTest(hookName string) error {
 	if !wantsJSON() {
 		fmt.Println()
 		fmt.Printf("  %s Testing %s/%s\n", bold("▶"), hookType, hookName)
-		fmt.Printf("  Event: %s\n", dim(payload.Title))
 		fmt.Println()
 	}
 
-	stdout, stderr, exitCode, err := hooks.RunTest(hookPath, payloadBytes)
+	cfg, err := config.Load()
 	if err != nil {
-		errMsg(
-			fmt.Sprintf("Hook failed to execute: %s", hookName),
-			err.Error(),
-			fmt.Sprintf("Check permissions: ls -la %s", hookPath),
-		)
 		return err
+	}
+	subjectID := "test-event"
+	if hookType == "after-sync" {
+		subjectID = mockSyncCycleID
+	}
+	result := hooks.RunTest(context.Background(), cfg, hook, subjectID, payloadBytes)
+
+	details := map[string]any{
+		"hook_name":      hookName,
+		"hook_type":      hookType,
+		"payload_source": payloadSource,
+		"stdout":         result.Stdout,
+		"stderr":         result.Stderr,
+		"status":         result.Status,
+		"duration_ms":    result.DurationMs,
+		"exit_code":      result.ExitCode,
+		"success":        result.Status == "success",
+	}
+	if eventPayload, ok := payload.(calendar.HookPayload); ok {
+		details["event_title"] = eventPayload.Title
+	}
+	if !wantsJSON() {
+		printTestOutput(result)
+	}
+	if result.Status != "success" {
+		code := "hook_failed"
+		if result.Status == "timeout" {
+			code = "hook_timeout"
+		}
+		return newExitError(1, "test", code, fmt.Sprintf("hook %s %s", hookName, result.Status), details, result.Err)
 	}
 
 	if wantsJSON() {
-		return writeCommandJSON("test", map[string]any{
-			"hook_name":      hookName,
-			"hook_type":      hookType,
-			"payload_source": payloadSource,
-			"event_title":    payload.Title,
-			"stdout":         stdout,
-			"stderr":         stderr,
-			"exit_code":      exitCode,
-			"success":        exitCode == 0,
-		})
+		return writeCommandJSON("test", details)
 	}
 
-	if stdout != "" {
-		fmt.Printf("  %s\n", bold("stdout"))
-		fmt.Printf("  %s\n", stdout)
-	}
-	if stderr != "" {
-		fmt.Printf("  %s\n", bold("stderr"))
-		fmt.Printf("  %s\n", red(stderr))
-	}
-
-	if exitCode == 0 {
-		fmt.Printf("  %s Hook passed (exit 0)\n", symPass())
-	} else {
-		fmt.Printf("  %s Hook failed (exit %d)\n", symFail(), exitCode)
-	}
+	fmt.Printf("  %s Hook passed (exit 0)\n", symPass())
 	fmt.Println()
 
 	return nil
 }
 
-func findHook(name string) (string, string, error) {
-	allHooks, err := hooks.Discover()
-	if err != nil {
-		return "", "", err
+func printTestOutput(result hooks.Result) {
+	if result.Stdout != "" {
+		fmt.Printf("  %s\n", bold("stdout"))
+		fmt.Printf("  %s\n", result.Stdout)
 	}
+	if result.Stderr != "" {
+		fmt.Fprintf(os.Stderr, "  %s\n", bold("stderr"))
+		fmt.Fprintf(os.Stderr, "  %s\n", red(result.Stderr))
+	}
+}
 
-	for _, hookType := range hooks.ValidTypes {
-		for _, h := range allHooks[hookType] {
-			if h.Name == name {
-				return h.Path, hookType, nil
-			}
+func findHook(name, hookType string) (hooks.Hook, error) {
+	if hookType != "" && !hooks.IsValidType(hookType) {
+		return hooks.Hook{}, newExitError(2, "test", "invalid_hook_type", fmt.Sprintf("invalid hook type: %s", hookType), map[string]any{"valid_types": hooks.ValidTypes}, nil)
+	}
+	allHooks := make(map[string][]hooks.Hook)
+	if hookType != "" {
+		hookList, err := hooks.DiscoverType(hookType)
+		if err != nil {
+			return hooks.Hook{}, err
+		}
+		allHooks[hookType] = hookList
+	} else {
+		var err error
+		allHooks, err = hooks.Discover()
+		if err != nil {
+			return hooks.Hook{}, err
 		}
 	}
 
-	for _, hookType := range hooks.ValidTypes {
-		path := filepath.Join(config.HooksDir(), hookType, name)
+	var matches []hooks.Hook
+	for _, candidateType := range hooks.ValidTypes {
+		if hookType != "" && hookType != candidateType {
+			continue
+		}
+		for _, h := range allHooks[candidateType] {
+			if h.Name == name {
+				matches = append(matches, h)
+			}
+		}
+	}
+	if len(matches) == 1 {
+		return matches[0], nil
+	}
+	if len(matches) > 1 {
+		types := make([]string, 0, len(matches))
+		for _, match := range matches {
+			types = append(types, match.Type)
+		}
+		return hooks.Hook{}, newExitError(2, "test", "ambiguous_hook", fmt.Sprintf("hook name %q exists in multiple types", name), map[string]any{"matches": types}, nil)
+	}
+
+	for _, candidateType := range hooks.ValidTypes {
+		if hookType != "" && hookType != candidateType {
+			continue
+		}
+		path := filepath.Join(config.HooksDir(), candidateType, name)
 		if _, err := os.Stat(path); err == nil {
 			errMsg(
 				fmt.Sprintf("Hook found but not executable: %s", name),
 				path,
 				fmt.Sprintf("chmod +x %s", path),
 			)
-			return "", "", fmt.Errorf("hook not executable")
+			return hooks.Hook{}, fmt.Errorf("hook not executable")
 		}
 	}
 
@@ -128,10 +177,13 @@ func findHook(name string) (string, string, error) {
 		"No hook with that name exists in any hook directory.",
 		"calvin hooks list",
 	)
-	return "", "", fmt.Errorf("hook not found: %s", name)
+	return hooks.Hook{}, fmt.Errorf("hook not found: %s", name)
 }
 
-func buildTestPayload(hookType string) (calendar.HookPayload, string, error) {
+func buildTestPayload(hookType string) (any, string, error) {
+	if hookType == "after-sync" {
+		return mockSyncPayload(), "mock", nil
+	}
 	if testEventID != "" {
 		payload, err := payloadFromDB(testEventID, hookType)
 		return payload, "cache", err
@@ -145,6 +197,18 @@ func buildTestPayload(hookType string) (calendar.HookPayload, string, error) {
 	}
 
 	return mockPayload(hookType), "mock", nil
+}
+
+const mockSyncCycleID = "00000000000000000000000000000001"
+
+func mockSyncPayload() calendar.SyncHookPayload {
+	started := time.Date(2025, 1, 15, 12, 0, 0, 0, time.UTC)
+	return buildSyncHookPayload(mockSyncCycleID, "manual", started, started.Add(1250*time.Millisecond), 1, []calendar.SyncCalendarResult{{
+		CalendarID: "primary",
+		Outcome:    "success",
+		Mode:       "full",
+		SyncCounts: calendar.SyncCounts{Fetched: 4, Added: 1, Modified: 1, Deleted: 1},
+	}}, nil)
 }
 
 func payloadFromDB(eventID, hookType string) (calendar.HookPayload, error) {

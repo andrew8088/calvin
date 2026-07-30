@@ -235,3 +235,53 @@ func TestFireHooks_RecordsExecution(t *testing.T) {
 		t.Errorf("recorded hook name = %q", execs[0].HookName)
 	}
 }
+
+func TestFireSyncHooks_UsesCycleIdentityAndEnvironment(t *testing.T) {
+	setupTestEnv(t)
+	logging.InitStdout()
+	d := openTestDB(t)
+	dir := t.TempDir()
+	hook := writeScript(t, dir, "sync-hook", "#!/bin/sh\ntest \"$CALVIN_HOOK_TYPE\" = after-sync || exit 2\ntest \"$CALVIN_CYCLE_ID\" = 00000000000000000000000000000001 || exit 3\ntest -n \"$CALVIN_SYNC_FILE\" || exit 4\ncat \"$CALVIN_SYNC_FILE\"")
+	hook.Type = "after-sync"
+	executor := NewExecutor(testCfg(), d)
+	payload := calendar.SyncHookPayload{SchemaVersion: 1, HookType: "after-sync", CycleID: "00000000000000000000000000000001", Errors: []calendar.SyncError{}}
+
+	results := executor.FireSyncHooks(context.Background(), payload, []Hook{hook})
+	if len(results) != 1 || results[0].Status != "success" || results[0].CycleID != payload.CycleID {
+		t.Fatalf("results = %#v", results)
+	}
+	execs, err := d.ListHookExecutions("after-sync", 20)
+	if err != nil || len(execs) != 1 || execs[0].CycleID != payload.CycleID {
+		t.Fatalf("executions = %#v, err = %v", execs, err)
+	}
+}
+
+func TestFireSyncHooks_WaitsForConcurrencySlot(t *testing.T) {
+	setupTestEnv(t)
+	logging.InitStdout()
+	d := openTestDB(t)
+	hook := writeScript(t, t.TempDir(), "queued-sync-hook", "#!/bin/sh\necho ran")
+	hook.Type = "after-sync"
+	cfg := testCfg()
+	cfg.HookTimeoutSeconds = 1
+	cfg.MaxConcurrentHooks = 1
+	executor := NewExecutor(cfg, d)
+	executor.semaphore <- struct{}{}
+
+	done := make(chan []Result, 1)
+	go func() {
+		done <- executor.FireSyncHooks(context.Background(), calendar.SyncHookPayload{
+			SchemaVersion: 1,
+			HookType:      "after-sync",
+			CycleID:       "00000000000000000000000000000001",
+			Errors:        []calendar.SyncError{},
+		}, []Hook{hook})
+	}()
+	time.Sleep(1100 * time.Millisecond)
+	<-executor.semaphore
+
+	results := <-done
+	if len(results) != 1 || results[0].Status != "success" {
+		t.Fatalf("results = %#v", results)
+	}
+}

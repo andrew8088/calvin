@@ -126,7 +126,7 @@ func runStatus() error {
 
 	fmt.Printf("  %s\n", bold("Hooks"))
 	parts := []string{}
-	for _, t := range []string{"before-event-start", "on-event-start", "on-event-end"} {
+	for _, t := range hooks.ValidTypes {
 		if c, ok := hookCounts[t]; ok && c > 0 {
 			parts = append(parts, fmt.Sprintf("%d %s", c, t))
 		}
