@@ -146,8 +146,8 @@ func TestBuildSyncQueryPlanFullSync(t *testing.T) {
 	if spec.syncToken != "" {
 		t.Fatalf("syncToken = %q, want empty", spec.syncToken)
 	}
-	if spec.orderBy != "startTime" {
-		t.Fatalf("orderBy = %q, want startTime", spec.orderBy)
+	if spec.orderBy != "" {
+		t.Fatalf("orderBy = %q, want empty", spec.orderBy)
 	}
 	if spec.timeMin != now.Format(time.RFC3339) {
 		t.Fatalf("timeMin = %q, want %q", spec.timeMin, now.Format(time.RFC3339))
@@ -161,6 +161,58 @@ func TestBuildSyncQueryPlanFullSync(t *testing.T) {
 	}
 	if pageSpec.timeMin != spec.timeMin || pageSpec.timeMax != spec.timeMax || pageSpec.orderBy != spec.orderBy {
 		t.Fatal("paginated full-sync request should preserve the original filters")
+	}
+}
+
+func TestSyncFullQueryOmitsOrderBy(t *testing.T) {
+	now := time.Date(2026, 4, 18, 15, 30, 0, 0, time.UTC)
+	syncer := NewSyncer(oauth2.StaticTokenSource(&oauth2.Token{AccessToken: "token"}))
+	syncer.now = func() time.Time { return now }
+
+	syncer.newService = func(ctx context.Context, _ oauth2.TokenSource) (*googlecalendar.Service, error) {
+		client := &http.Client{
+			Transport: roundTripperFunc(func(req *http.Request) (*http.Response, error) {
+				query := req.URL.Query()
+				if got := query.Get("orderBy"); got != "" {
+					t.Errorf("orderBy = %q, want empty", got)
+				}
+				if got := query.Get("syncToken"); got != "" {
+					t.Errorf("syncToken = %q, want empty", got)
+				}
+				if got := query.Get("timeMin"); got != now.Format(time.RFC3339) {
+					t.Errorf("timeMin = %q, want %q", got, now.Format(time.RFC3339))
+				}
+				wantMax := now.Add(7 * 24 * time.Hour).Format(time.RFC3339)
+				if got := query.Get("timeMax"); got != wantMax {
+					t.Errorf("timeMax = %q, want %q", got, wantMax)
+				}
+				if got := query.Get("singleEvents"); got != "true" {
+					t.Errorf("singleEvents = %q, want true", got)
+				}
+				if got := query.Get("showDeleted"); got != "true" {
+					t.Errorf("showDeleted = %q, want true", got)
+				}
+
+				return jsonResponse(req, `{"nextSyncToken":"fresh-sync-token"}`), nil
+			}),
+		}
+
+		return googlecalendar.NewService(
+			ctx,
+			option.WithHTTPClient(client),
+			option.WithEndpoint("https://calendar.test/"),
+		)
+	}
+
+	_, nextSyncToken, fullSync, err := syncer.Sync(context.Background(), "primary", "")
+	if err != nil {
+		t.Fatalf("Sync: %v", err)
+	}
+	if !fullSync {
+		t.Fatal("expected full sync")
+	}
+	if nextSyncToken != "fresh-sync-token" {
+		t.Fatalf("nextSyncToken = %q, want fresh-sync-token", nextSyncToken)
 	}
 }
 

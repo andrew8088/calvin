@@ -52,7 +52,6 @@ func buildSyncQueryPlan(now time.Time, syncToken string) syncQueryPlan {
 		return plan
 	}
 
-	plan.orderBy = "startTime"
 	plan.timeMin = now.Format(time.RFC3339)
 	plan.timeMax = now.Add(7 * 24 * time.Hour).Format(time.RFC3339)
 	return plan
