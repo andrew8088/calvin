@@ -268,13 +268,27 @@ func (d *DB) ListEventsOverlapping(start, end time.Time) ([]calendar.Event, erro
 	return events, err
 }
 
-func (d *DB) DeleteStaleSyncGenerationForCalendar(calendarID string, currentGen int64) ([]string, error) {
+// DeleteStaleSyncGenerationForCalendar removes the calendar's rows that a full
+// sync did not refresh, and returns the IDs of the ones that were not already
+// cancelled.
+//
+// Rows whose event ended at or before cutoff are left alone. A full sync only
+// asks Google for events that have not ended yet, so its silence about an
+// earlier event says nothing about whether that event still exists.
+//
+// End times are compared as instants, not as strings: rows keep whatever UTC
+// offset Google returned, and text order is wrong across offsets.
+func (d *DB) DeleteStaleSyncGenerationForCalendar(calendarID string, currentGen int64, cutoff time.Time) ([]string, error) {
+	cutoffUTC := cutoff.UTC().Format(time.RFC3339)
+
 	var deleted []string
 	err := d.withConn(context.Background(), func(conn *sqlite.Conn) error {
 		return sqlitex.ExecuteTransient(conn, `
-			SELECT id FROM events WHERE calendar_id = ? AND sync_generation < ? AND status != 'cancelled'
+			SELECT id FROM events
+			WHERE calendar_id = ? AND sync_generation < ? AND status != 'cancelled'
+				AND datetime(end_time) > datetime(?)
 		`, &sqlitex.ExecOptions{
-			Args: []any{calendarID, currentGen},
+			Args: []any{calendarID, currentGen, cutoffUTC},
 			ResultFunc: func(stmt *sqlite.Stmt) error {
 				deleted = append(deleted, stmt.ColumnText(0))
 				return nil
@@ -286,9 +300,11 @@ func (d *DB) DeleteStaleSyncGenerationForCalendar(calendarID string, currentGen 
 	}
 	err = d.withConn(context.Background(), func(conn *sqlite.Conn) error {
 		return sqlitex.ExecuteTransient(conn, `
-			DELETE FROM events WHERE calendar_id = ? AND sync_generation < ?
+			DELETE FROM events
+			WHERE calendar_id = ? AND sync_generation < ?
+				AND datetime(end_time) > datetime(?)
 		`, &sqlitex.ExecOptions{
-			Args: []any{calendarID, currentGen},
+			Args: []any{calendarID, currentGen, cutoffUTC},
 		})
 	})
 	return deleted, err

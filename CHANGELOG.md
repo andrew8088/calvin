@@ -7,10 +7,12 @@
 - Added `after-sync` hooks with versioned cycle payloads, per-calendar outcomes, change totals, timing, and structured errors.
 - Added `calvin hooks history`, cycle-aware execution records, and the `sync-hook-payload` schema.
 - Added lifecycle-hook templates and deterministic `calvin test --type after-sync` support.
+- Added `calvin backfill [--days N]` to fetch past events into the local cache after the daemon has been down.
 
 ### Fixed
 
 - Event diff counts now reflect transitions into and out of the active calendar view.
+- A full sync no longer deletes cached events that had already ended. It only fetches events that have not ended yet, and used to treat every other row as stale.
 
 ## v0.9.0 — 2026-04-17
 

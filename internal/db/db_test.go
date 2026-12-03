@@ -397,7 +397,8 @@ func TestDeleteStaleSyncGenerationForCalendar(t *testing.T) {
 	other.Calendar = "work@company.com"
 	d.UpsertEvent(other, 1)
 
-	deleted, err := d.DeleteStaleSyncGenerationForCalendar("primary", 2)
+	cutoff := time.Date(2026, 4, 14, 9, 0, 0, 0, time.UTC)
+	deleted, err := d.DeleteStaleSyncGenerationForCalendar("primary", 2, cutoff)
 	if err != nil {
 		t.Fatalf("DeleteStaleSyncGenerationForCalendar: %v", err)
 	}
@@ -416,6 +417,91 @@ func TestDeleteStaleSyncGenerationForCalendar(t *testing.T) {
 	got, _ = d.GetEvent("other-calendar")
 	if got == nil {
 		t.Error("event from another calendar should remain")
+	}
+}
+
+// A full sync never asks Google about events that have already ended, so the
+// cleanup that follows it must not treat their absence as deletion.
+func TestDeleteStaleSyncGenerationForCalendar_KeepsEventsThatAlreadyEnded(t *testing.T) {
+	cutoff := time.Date(2026, 4, 14, 12, 0, 0, 0, time.UTC)
+	ahead := time.FixedZone("UTC+2", 2*60*60)
+	behind := time.FixedZone("UTC-4", -4*60*60)
+
+	tests := []struct {
+		name       string
+		start, end time.Time
+		wantKept   bool
+	}{
+		{
+			name:     "ended before the cutoff",
+			start:    time.Date(2026, 4, 14, 10, 0, 0, 0, time.UTC),
+			end:      time.Date(2026, 4, 14, 11, 0, 0, 0, time.UTC),
+			wantKept: true,
+		},
+		{
+			name:     "ended exactly at the cutoff",
+			start:    time.Date(2026, 4, 14, 11, 0, 0, 0, time.UTC),
+			end:      time.Date(2026, 4, 14, 12, 0, 0, 0, time.UTC),
+			wantKept: true,
+		},
+		{
+			name:     "under way at the cutoff",
+			start:    time.Date(2026, 4, 14, 11, 30, 0, 0, time.UTC),
+			end:      time.Date(2026, 4, 14, 12, 30, 0, 0, time.UTC),
+			wantKept: false,
+		},
+		{
+			name:     "starts after the cutoff",
+			start:    time.Date(2026, 4, 14, 13, 0, 0, 0, time.UTC),
+			end:      time.Date(2026, 4, 14, 14, 0, 0, 0, time.UTC),
+			wantKept: false,
+		},
+		{
+			// 13:30+02:00 is 11:30 UTC. Compared as text it sorts after the
+			// cutoff and would be deleted.
+			name:     "ended before the cutoff in a zone ahead of UTC",
+			start:    time.Date(2026, 4, 14, 12, 30, 0, 0, ahead),
+			end:      time.Date(2026, 4, 14, 13, 30, 0, 0, ahead),
+			wantKept: true,
+		},
+		{
+			// 08:30-04:00 is 12:30 UTC. Compared as text it sorts before the
+			// cutoff and would be kept.
+			name:     "under way at the cutoff in a zone behind UTC",
+			start:    time.Date(2026, 4, 14, 7, 30, 0, 0, behind),
+			end:      time.Date(2026, 4, 14, 8, 30, 0, 0, behind),
+			wantKept: false,
+		},
+	}
+
+	for i, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			d := openTestDB(t)
+
+			id := fmt.Sprintf("evt-%d", i)
+			e := testEvent(id)
+			e.Start = tt.start
+			e.End = tt.end
+			if err := d.UpsertEvent(e, 1); err != nil {
+				t.Fatalf("UpsertEvent: %v", err)
+			}
+
+			deleted, err := d.DeleteStaleSyncGenerationForCalendar("primary", 2, cutoff)
+			if err != nil {
+				t.Fatalf("DeleteStaleSyncGenerationForCalendar: %v", err)
+			}
+
+			got, err := d.GetEvent(id)
+			if err != nil {
+				t.Fatalf("GetEvent: %v", err)
+			}
+			if kept := got != nil; kept != tt.wantKept {
+				t.Errorf("kept = %v, want %v", kept, tt.wantKept)
+			}
+			if reported := len(deleted) == 1 && deleted[0] == id; reported == tt.wantKept {
+				t.Errorf("deleted = %v, want the event reported only when it is removed", deleted)
+			}
+		})
 	}
 }
 

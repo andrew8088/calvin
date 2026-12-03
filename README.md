@@ -59,6 +59,7 @@ calvin auth          Authenticate with Google Calendar
 calvin start         Start the daemon (--background for detached)
 calvin stop          Stop the daemon
 calvin sync          Force an immediate calendar sync
+calvin backfill      Fetch past events into the local cache (--days N)
 calvin status        Show daemon health dashboard
 calvin next          Show next upcoming event with countdown
 calvin events        List today's events
@@ -79,6 +80,17 @@ calvin doctor        Run health checks
 calvin logs          Show daemon logs (--hook, --level, --event filters)
 calvin version       Print version
 ```
+
+### Backfilling past days
+
+The daemon only asks Google for events that have not ended yet, so days it was not running are missing from the local cache, or stale. `calvin backfill` fetches them:
+
+```bash
+calvin backfill            # today and the six days before it
+calvin backfill --days 14
+```
+
+`--days` counts calendar days including today. Backfill adds missing events and updates ones that changed or were cancelled; it never removes anything, leaves sync state untouched, and works whether or not the daemon is running.
 
 ## Agent Usage
 

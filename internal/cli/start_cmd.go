@@ -166,6 +166,7 @@ func runForeground(cfg *config.Config) error {
 		var allEvents []calendar.Event
 		var allDiffs []calendar.DiffResult
 		fullSyncCalendars := make([]string, 0, len(calendars))
+		fullSyncFetchedAt := make(map[string]time.Time, len(calendars))
 		calendarIndexes := make(map[string]int, len(calendars))
 		results := make([]calendar.SyncCalendarResult, 0, len(calendars))
 		errors := make([]calendar.SyncError, 0)
@@ -198,6 +199,7 @@ func runForeground(cfg *config.Config) error {
 			}
 			result.Mode = syncMode(syncToken == "")
 			events, newToken, fullSync, err := syncer.Sync(ctx, cal.ID, syncToken)
+			fetchedAt := time.Now()
 			result.Mode = syncMode(fullSync)
 			if err != nil {
 				failCount++
@@ -264,11 +266,15 @@ func runForeground(cfg *config.Config) error {
 			allDiffs = append(allDiffs, diffs...)
 			if fullSync {
 				fullSyncCalendars = append(fullSyncCalendars, cal.ID)
+				fullSyncFetchedAt[cal.ID] = fetchedAt
 			}
 		}
 
+		// A full sync only asks for events that have not ended yet, so anything
+		// that had ended by the time it returned is outside what it can vouch
+		// for and is not cleaned up.
 		for _, calendarID := range fullSyncCalendars {
-			deleted, err := database.DeleteStaleSyncGenerationForCalendar(calendarID, newGen)
+			deleted, err := database.DeleteStaleSyncGenerationForCalendar(calendarID, newGen, fullSyncFetchedAt[calendarID])
 			if err != nil {
 				message := safeSyncError(err)
 				idx := calendarIndexes[calendarID]

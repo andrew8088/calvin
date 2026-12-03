@@ -171,7 +171,7 @@ func TestScheduleFromDB_CleansRemovedEvents(t *testing.T) {
 		t.Fatalf("expected 1 timer")
 	}
 
-	if _, err := d.DeleteStaleSyncGenerationForCalendar("primary", 2); err != nil {
+	if _, err := d.DeleteStaleSyncGenerationForCalendar("primary", 2, time.Now()); err != nil {
 		t.Fatalf("DeleteStaleSyncGenerationForCalendar: %v", err)
 	}
 	s.ScheduleFromDB(context.Background())

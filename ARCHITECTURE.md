@@ -164,7 +164,8 @@ sequenceDiagram
 - Incremental syncs rely on Google's sync token and are not constrained by that initial 7-day window.
 - Events are normalized before they touch the rest of the system.
 - Diffing happens before upsert so the scheduler can distinguish added, modified, and deleted events.
-- Full-sync cleanup removes rows whose `sync_generation` is older than the current generation for that calendar.
+- Full-sync cleanup removes rows whose `sync_generation` is older than the current generation for that calendar, except rows for events that had already ended when the full sync returned. A full sync never asks about the past, so its silence there is not evidence of deletion.
+- `calvin backfill` is the only path that asks Google for past events. It is a one-shot bounded read (`Syncer.FetchBetween`) with no sync token; it upserts at the current sync generation and leaves sync tokens untouched, so it can run beside the daemon.
 - Every attempted cycle produces a `success`, `degraded`, or `failed` lifecycle payload after scheduling has been attempted.
 - `after-sync` hooks run once per cycle, including degraded and failed cycles. Their own failures do not change the frozen cycle outcome.
 

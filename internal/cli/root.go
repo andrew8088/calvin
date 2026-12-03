@@ -96,6 +96,7 @@ func init() {
 	rootCmd.AddCommand(versionCmd)
 	rootCmd.AddCommand(completionCmd)
 	rootCmd.AddCommand(syncCmd)
+	rootCmd.AddCommand(backfillCmd)
 	rootCmd.AddCommand(weekCmd)
 	rootCmd.AddCommand(freeCmd)
 }
